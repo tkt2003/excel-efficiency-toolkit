@@ -1027,3 +1027,37 @@ def test_split_worker_initializes_and_uninitializes_com_on_worker_thread(monkeyp
     assert events == ["operation", ("success", True)]
     assert FakePythonCom.initialized == 1
     assert FakePythonCom.uninitialized == 1
+
+
+def test_split_ui_logs_completed_count_when_cancelled(monkeypatch):
+    controller, dialogs, button, logger, _ = _rows_controller(
+        split_mode="each_row",
+        output_mode="files",
+    )
+    monkeypatch.setattr(
+        export_split_ui.filedialog,
+        "askopenfilename",
+        Mock(return_value="D:/data/source.xlsx"),
+    )
+    monkeypatch.setattr(
+        export_split_ui.filedialog,
+        "askdirectory",
+        Mock(return_value="D:/output_folder"),
+    )
+    mock_to_files = Mock(
+        return_value={
+            "workbook_name": "source.xlsx",
+            "source_sheet_name": "Sheet1",
+            "created_file_count": 7,
+            "copied_row_count": 7,
+            "rows_per_part": 1,
+            "output_dir": "D:/output_folder",
+            "output_paths": [f"D:/output_folder/f{i}.xlsx" for i in range(7)],
+            "cancelled": True,
+        }
+    )
+    monkeypatch.setattr(export_split_ui, "split_workbook_sheet_by_rows_to_files", mock_to_files)
+
+    controller.run_split_rows()
+
+    logger.info.assert_any_call("拆分任务已由用户取消，已完成 7 个文件。")

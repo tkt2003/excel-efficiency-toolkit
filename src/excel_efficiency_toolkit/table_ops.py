@@ -1,3 +1,5 @@
+from collections.abc import Iterable
+from contextlib import contextmanager
 from dataclasses import dataclass
 import os
 import threading
@@ -8,6 +10,8 @@ from .name_utils import get_safe_sheet_name, get_unique_sheet_name
 
 
 XL_SHEET_VISIBLE = -1
+XL_CALCULATION_MANUAL = -4135
+_THREAD_EXCEL_PREFS = threading.local()
 _INVALID_SPLIT_FILENAME_CHARS = frozenset('<>:"/\\|?*')
 _WINDOWS_RESERVED_FILE_NAMES = frozenset(
     {
@@ -95,6 +99,42 @@ def build_row_split_plans(
         batch_index += 1
         current_start = current_end + 1
     return plans
+
+
+def merge_row_intervals_desc(rows: Iterable[int]) -> list[tuple[int, int]]:
+    """将待删除行号合并为不重叠的连续闭区间，并按行号从大到小（自下而上）排序。"""
+    unique_rows = sorted(set(rows))
+    if not unique_rows:
+        return []
+    if unique_rows[0] < 1:
+        raise ValueError("行号必须大于等于 1。")
+
+    intervals: list[tuple[int, int]] = []
+    start = prev = unique_rows[0]
+    for row in unique_rows[1:]:
+        if row == prev + 1:
+            prev = row
+        else:
+            intervals.append((start, prev))
+            start = prev = row
+    intervals.append((start, prev))
+    intervals.reverse()
+    return intervals
+
+
+def _get_row_split_delete_ranges(
+    data_start_row: int,
+    last_row: int,
+    keep_start_row: int,
+    keep_end_row: int,
+) -> list[tuple[int, int]]:
+    """计算按行拆分时需删除的逆序连续行区间，每份最多返回 2 个区间。"""
+    ranges: list[tuple[int, int]] = []
+    if keep_end_row < last_row:
+        ranges.append((keep_end_row + 1, last_row))
+    if keep_start_row > data_start_row:
+        ranges.append((data_start_row, keep_start_row - 1))
+    return ranges
 
 
 def _get_row_split_rows_to_delete(
@@ -193,6 +233,67 @@ def _get_split_rows_to_delete(
         for offset in range(len(split_values) - 1, -1, -1)
         if _normalize_split_target(split_values[offset]) != target
     ]
+
+
+def _build_complement_row_ranges_desc(
+    kept_rows: list[int],
+    data_start_row: int,
+    last_row: int,
+) -> list[tuple[int, int]]:
+    """根据有序保留行号计算数据区 [data_start_row, last_row] 内待删除的逆序连续区间。"""
+    if last_row < data_start_row:
+        return []
+    ranges: list[tuple[int, int]] = []
+    cursor = data_start_row
+    for kept_row in kept_rows:
+        if kept_row > cursor:
+            ranges.append((cursor, kept_row - 1))
+        cursor = kept_row + 1
+    if cursor <= last_row:
+        ranges.append((cursor, last_row))
+    ranges.reverse()
+    return ranges
+
+
+def _get_column_split_delete_ranges(
+    split_values: list[object],
+    target: str,
+    data_start_row: int,
+) -> list[tuple[int, int]]:
+    if not split_values:
+        return []
+    kept_rows = [
+        data_start_row + offset
+        for offset, value in enumerate(split_values)
+        if _normalize_split_target(value) == target
+    ]
+    last_row = data_start_row + len(split_values) - 1
+    return _build_complement_row_ranges_desc(kept_rows, data_start_row, last_row)
+
+
+def _build_column_split_delete_ranges_map(
+    split_values: list[object],
+    targets: list[str],
+    data_start_row: int,
+) -> dict[str, tuple[list[tuple[int, int]], int]]:
+    """一次性扫描拆分列值，预计算每个目标分组的逆序删除区间和保留行数。"""
+    if not split_values:
+        return {target: ([], 0) for target in targets}
+
+    kept_rows_by_target: dict[str, list[int]] = {target: [] for target in targets}
+    for offset, value in enumerate(split_values):
+        normalized = _normalize_split_target(value)
+        if normalized in kept_rows_by_target:
+            kept_rows_by_target[normalized].append(data_start_row + offset)
+
+    last_row = data_start_row + len(split_values) - 1
+    return {
+        target: (
+            _build_complement_row_ranges_desc(kept_rows_by_target[target], data_start_row, last_row),
+            len(kept_rows_by_target[target]),
+        )
+        for target in targets
+    }
 
 
 def clean_split_filename(name: str | None) -> str:
@@ -341,6 +442,77 @@ def _find_workbook_session_by_path(normalized_path: str) -> WorkbookSession | No
     return None
 
 
+@contextmanager
+def _prefer_hidden_new_excel(enabled: bool = True):
+    """仅在当前线程通过 DispatchEx 新建 Excel 实例时使用后台不可见模式。
+
+    保持 _get_or_open_workbook(source_path, logger=None) 签名兼容，也绝不隐藏用户已有 Excel。
+    """
+    previous = getattr(_THREAD_EXCEL_PREFS, "hide_new_excel", False)
+    _THREAD_EXCEL_PREFS.hide_new_excel = enabled
+    try:
+        yield
+    finally:
+        _THREAD_EXCEL_PREFS.hide_new_excel = previous
+
+
+@contextmanager
+def _excel_split_performance_context(workbook, *, hide_owned_excel: bool = False):
+    """拆分期间临时抑制 Excel 重绘、事件、提示与自动重算，退出时严格恢复原值。
+
+    必须在打开源工作簿之后进入、关闭源工作簿之前退出（Excel 读取/设置 Calculation 要求存在打开的工作簿）。
+    """
+    excel = getattr(workbook, "Application", None)
+    if excel is None:
+        yield False
+        return
+
+    settings: list[tuple[str, object]] = [
+        ("ScreenUpdating", False),
+        ("EnableEvents", False),
+        ("DisplayAlerts", False),
+        ("Calculation", XL_CALCULATION_MANUAL),
+    ]
+    if hide_owned_excel:
+        session = _find_workbook_session(workbook)
+        excel_id = _get_excel_id(excel)
+        if (
+            session is not None
+            and session.owns_excel
+            and _EXCEL_SESSION_COUNTS.get(excel_id, 0) <= 1
+        ):
+            settings.insert(0, ("Visible", False))
+
+    saved: list[tuple[str, object]] = []
+    manual_calc_active = False
+    for attr, target_value in settings:
+        try:
+            original_value = getattr(excel, attr)
+        except Exception:
+            continue
+        if attr == "Calculation" and original_value == XL_CALCULATION_MANUAL:
+            manual_calc_active = True
+            continue
+        if original_value == target_value:
+            continue
+        try:
+            setattr(excel, attr, target_value)
+            saved.append((attr, original_value))
+            if attr == "Calculation":
+                manual_calc_active = True
+        except Exception:
+            continue
+
+    try:
+        yield manual_calc_active
+    finally:
+        for attr, original_value in reversed(saved):
+            try:
+                setattr(excel, attr, original_value)
+            except Exception:
+                continue
+
+
 def _get_or_open_workbook(source_path: str, logger=None):
     if not source_path:
         raise ValueError("请选择源 Excel 工作簿。")
@@ -365,7 +537,7 @@ def _get_or_open_workbook(source_path: str, logger=None):
             excel = win32com.client.DispatchEx("Excel.Application")
         except Exception as exc:
             raise RuntimeError("无法创建独立的 Excel 实例，请确认 Excel/pywin32 可用。") from exc
-        excel.Visible = True
+        excel.Visible = not getattr(_THREAD_EXCEL_PREFS, "hide_new_excel", False)
         owns_excel = True
 
     for workbook in excel.Workbooks:
@@ -837,20 +1009,88 @@ def _collect_split_values(
     return split_values, build_split_targets(split_values)
 
 
+def _delete_row_ranges(sheet, row_ranges: list[tuple[int, int]]) -> int:
+    """按逆序连续区间一次性删除整行，返回 COM Delete 调用次数。"""
+    for start_row, end_row in row_ranges:
+        if start_row == end_row:
+            sheet.Rows(start_row).Delete()
+        else:
+            sheet.Rows(f"{start_row}:{end_row}").Delete()
+    return len(row_ranges)
+
+
+def _calculate_sheet_if_supported(sheet) -> None:
+    """在手动计算模式下刷新单个目标工作表的公式缓存值，避免保存过时计算结果。"""
+    calculate = getattr(sheet, "Calculate", None)
+    if callable(calculate):
+        calculate()
+
+
+def _disable_sheet_page_breaks(sheet) -> None:
+    """仅对复制出的新工作表关闭分页线重排开销，不修改源工作表设置。"""
+    try:
+        if hasattr(sheet, "DisplayPageBreaks"):
+            sheet.DisplayPageBreaks = False
+    except Exception:
+        pass
+
+
+def _copy_worksheet_to_target(
+    source_workbook,
+    source_sheet,
+    *,
+    destination_workbook=None,
+    sheet_name: str | None = None,
+):
+    if destination_workbook is None:
+        source_sheet.Copy()
+        copied_workbook = _get_new_workbook_after_sheet_copy(source_workbook)
+        new_sheet = copied_workbook.Worksheets(copied_workbook.Worksheets.Count)
+    else:
+        copied_workbook = destination_workbook
+        source_sheet.Copy(
+            None,
+            destination_workbook.Worksheets(destination_workbook.Worksheets.Count),
+        )
+        new_sheet = destination_workbook.Worksheets(destination_workbook.Worksheets.Count)
+
+    if sheet_name is not None:
+        new_sheet.Name = sheet_name
+    _disable_sheet_page_breaks(new_sheet)
+    return copied_workbook, new_sheet
+
+
+def _save_output_workbook(output_workbook, output_path: str, output_file_format: int) -> None:
+    output_workbook.SaveAs(
+        os.path.abspath(output_path),
+        FileFormat=output_file_format,
+    )
+
+
+def _close_output_workbook(output_workbook) -> None:
+    output_workbook.Close(SaveChanges=False)
+
+
 def _delete_non_target_rows(
     sheet,
     split_values: list[object],
     target: str,
     data_start_row: int,
+    *,
+    delete_ranges: list[tuple[int, int]] | None = None,
+    kept_row_count: int | None = None,
 ) -> int:
-    rows_to_delete = _get_split_rows_to_delete(
-        split_values,
-        target,
-        data_start_row,
-    )
-    for row_number in rows_to_delete:
-        sheet.Rows(row_number).Delete()
-    return len(split_values) - len(rows_to_delete)
+    if delete_ranges is None:
+        delete_ranges = _get_column_split_delete_ranges(
+            split_values,
+            target,
+            data_start_row,
+        )
+    _delete_row_ranges(sheet, delete_ranges)
+    if kept_row_count is not None:
+        return kept_row_count
+    deleted_count = sum(end_row - start_row + 1 for start_row, end_row in delete_ranges)
+    return len(split_values) - deleted_count
 
 
 def _close_workbook_without_saving(workbook) -> None:
@@ -906,30 +1146,30 @@ def _copy_sheet_and_delete_non_target_rows(
     *,
     destination_workbook=None,
     sheet_name: str | None = None,
+    delete_ranges: list[tuple[int, int]] | None = None,
+    kept_row_count: int | None = None,
+    recalculate_sheet: bool = False,
 ):
     copied_workbook = destination_workbook
     try:
-        if destination_workbook is None:
-            source_sheet.Copy()
-            copied_workbook = _get_new_workbook_after_sheet_copy(source_workbook)
-            new_sheet = copied_workbook.Worksheets(copied_workbook.Worksheets.Count)
-        else:
-            source_sheet.Copy(
-                None,
-                destination_workbook.Worksheets(destination_workbook.Worksheets.Count),
-            )
-            new_sheet = destination_workbook.Worksheets(destination_workbook.Worksheets.Count)
+        copied_workbook, new_sheet = _copy_worksheet_to_target(
+            source_workbook,
+            source_sheet,
+            destination_workbook=destination_workbook,
+            sheet_name=sheet_name,
+        )
 
-        if sheet_name is not None:
-            new_sheet.Name = sheet_name
-
-        kept_row_count = _delete_non_target_rows(
+        actual_kept_count = _delete_non_target_rows(
             new_sheet,
             split_values,
             target,
             data_start_row,
+            delete_ranges=delete_ranges,
+            kept_row_count=kept_row_count,
         )
-        return copied_workbook, new_sheet, kept_row_count
+        if recalculate_sheet:
+            _calculate_sheet_if_supported(new_sheet)
+        return copied_workbook, new_sheet, actual_kept_count
     except Exception:
         if destination_workbook is None and copied_workbook is not None:
             _close_workbook_without_saving(copied_workbook)
@@ -946,31 +1186,26 @@ def _copy_sheet_and_keep_row_range(
     *,
     destination_workbook=None,
     sheet_name: str | None = None,
+    recalculate_sheet: bool = False,
 ):
     copied_workbook = destination_workbook
     try:
-        if destination_workbook is None:
-            source_sheet.Copy()
-            copied_workbook = _get_new_workbook_after_sheet_copy(source_workbook)
-            new_sheet = copied_workbook.Worksheets(copied_workbook.Worksheets.Count)
-        else:
-            source_sheet.Copy(
-                None,
-                destination_workbook.Worksheets(destination_workbook.Worksheets.Count),
-            )
-            new_sheet = destination_workbook.Worksheets(destination_workbook.Worksheets.Count)
+        copied_workbook, new_sheet = _copy_worksheet_to_target(
+            source_workbook,
+            source_sheet,
+            destination_workbook=destination_workbook,
+            sheet_name=sheet_name,
+        )
 
-        if sheet_name is not None:
-            new_sheet.Name = sheet_name
-
-        rows_to_delete = _get_row_split_rows_to_delete(
+        delete_ranges = _get_row_split_delete_ranges(
             data_start_row=data_start_row,
             last_row=last_row,
             keep_start_row=keep_start_row,
             keep_end_row=keep_end_row,
         )
-        for row_number in rows_to_delete:
-            new_sheet.Rows(row_number).Delete()
+        _delete_row_ranges(new_sheet, delete_ranges)
+        if recalculate_sheet:
+            _calculate_sheet_if_supported(new_sheet)
 
         kept_row_count = keep_end_row - keep_start_row + 1
         return copied_workbook, new_sheet, kept_row_count
@@ -997,45 +1232,62 @@ def _split_workbook_sheet_by_column(
         data_start_row,
         logger,
     )
+    delete_ranges_map = _build_column_split_delete_ranges_map(
+        split_values,
+        targets,
+        data_start_row,
+    )
 
+    workbook_name = workbook.Name
+    source_sheet_name = source_sheet.Name
     existing_names = _get_workbook_sheet_names(workbook)
+    total_targets = len(targets)
     created_sheet_count = 0
     copied_row_count = 0
     cancelled = False
 
-    for index, target in enumerate(targets, start=1):
-        if cancel_token is not None and getattr(cancel_token, "is_cancelled", False):
-            cancelled = True
-            _log(logger, "info", "检测到用户取消操作，正在停止后续任务...")
-            break
+    with _excel_split_performance_context(workbook, hide_owned_excel=False) as manual_calc:
+        for index, target in enumerate(targets, start=1):
+            if cancel_token is not None and getattr(cancel_token, "is_cancelled", False):
+                cancelled = True
+                _log(
+                    logger,
+                    "info",
+                    f"检测到用户取消操作，已停止后续任务（已生成 {created_sheet_count} 个工作表）。",
+                )
+                break
 
-        if progress_callback is not None:
-            try:
-                progress_callback(index, len(targets), target)
-            except Exception:
-                pass
+            if progress_callback is not None:
+                try:
+                    progress_callback(index, total_targets, target)
+                except Exception:
+                    pass
 
-        safe_name = get_safe_sheet_name(target, fallback="空白")
-        unique_name = get_unique_sheet_name(safe_name, existing_names)
-        _, _, kept_row_count = _copy_sheet_and_delete_non_target_rows(
-            workbook,
-            source_sheet,
-            split_values,
-            target,
-            data_start_row,
-            destination_workbook=workbook,
-            sheet_name=unique_name,
-        )
+            safe_name = get_safe_sheet_name(target, fallback="空白")
+            unique_name = get_unique_sheet_name(safe_name, existing_names)
+            target_delete_ranges, target_kept_count = delete_ranges_map[target]
+            _, _, kept_row_count = _copy_sheet_and_delete_non_target_rows(
+                workbook,
+                source_sheet,
+                split_values,
+                target,
+                data_start_row,
+                destination_workbook=workbook,
+                sheet_name=unique_name,
+                delete_ranges=target_delete_ranges,
+                kept_row_count=target_kept_count,
+                recalculate_sheet=manual_calc,
+            )
 
-        created_sheet_count += 1
-        copied_row_count += kept_row_count
-        _log(logger, "info", f"已生成工作表：{unique_name}，复制 {kept_row_count} 行。")
+            created_sheet_count += 1
+            copied_row_count += kept_row_count
+            _log(logger, "info", f"已生成工作表：{unique_name}，复制 {kept_row_count} 行。")
 
     if not cancelled:
         _log(logger, "info", f"拆分完成，共生成 {created_sheet_count} 个工作表，复制 {copied_row_count} 行。")
     res = {
-        "workbook_name": workbook.Name,
-        "source_sheet_name": source_sheet.Name,
+        "workbook_name": workbook_name,
+        "source_sheet_name": source_sheet_name,
         "created_sheet_count": created_sheet_count,
         "copied_row_count": copied_row_count,
     }
@@ -1154,10 +1406,13 @@ def _split_workbook_sheet_by_rows(
         custom_names=custom_names,
     )
 
+    workbook_name = workbook.Name
+    source_sheet_name = source_sheet.Name
+    total_plans = len(plans)
     _log(
         logger,
         "info",
-        f"准备按行拆分工作表：{source_sheet.Name}，数据行范围：{data_start_row}~{last_row}，每份 {rows_per_part} 行，共 {len(plans)} 份",
+        f"准备按行拆分工作表：{source_sheet_name}，数据行范围：{data_start_row}~{last_row}，每份 {rows_per_part} 行，共 {total_plans} 份",
     )
 
     existing_names = _get_workbook_sheet_names(workbook)
@@ -1165,44 +1420,50 @@ def _split_workbook_sheet_by_rows(
     copied_row_count = 0
     cancelled = False
 
-    for index, part in enumerate(plans, start=1):
-        if cancel_token is not None and getattr(cancel_token, "is_cancelled", False):
-            cancelled = True
-            _log(logger, "info", "检测到用户取消操作，正在停止后续任务...")
-            break
+    with _excel_split_performance_context(workbook, hide_owned_excel=False) as manual_calc:
+        for index, part in enumerate(plans, start=1):
+            if cancel_token is not None and getattr(cancel_token, "is_cancelled", False):
+                cancelled = True
+                _log(
+                    logger,
+                    "info",
+                    f"检测到用户取消操作，已停止后续任务（已生成 {created_sheet_count} 个工作表）。",
+                )
+                break
 
-        if progress_callback is not None:
-            try:
-                progress_callback(index, len(plans), part.name)
-            except Exception:
-                pass
+            if progress_callback is not None:
+                try:
+                    progress_callback(index, total_plans, part.name)
+                except Exception:
+                    pass
 
-        safe_name = get_safe_sheet_name(part.name, fallback="数据")
-        unique_name = get_unique_sheet_name(safe_name, existing_names)
-        _, _, kept_row_count = _copy_sheet_and_keep_row_range(
-            workbook,
-            source_sheet,
-            data_start_row=data_start_row,
-            last_row=last_row,
-            keep_start_row=part.keep_start_row,
-            keep_end_row=part.keep_end_row,
-            destination_workbook=workbook,
-            sheet_name=unique_name,
-        )
+            safe_name = get_safe_sheet_name(part.name, fallback="数据")
+            unique_name = get_unique_sheet_name(safe_name, existing_names)
+            _, _, kept_row_count = _copy_sheet_and_keep_row_range(
+                workbook,
+                source_sheet,
+                data_start_row=data_start_row,
+                last_row=last_row,
+                keep_start_row=part.keep_start_row,
+                keep_end_row=part.keep_end_row,
+                destination_workbook=workbook,
+                sheet_name=unique_name,
+                recalculate_sheet=manual_calc,
+            )
 
-        created_sheet_count += 1
-        copied_row_count += kept_row_count
-        _log(
-            logger,
-            "info",
-            f"已生成工作表：{unique_name}，保留第 {part.keep_start_row}~{part.keep_end_row} 行（共 {kept_row_count} 行）。",
-        )
+            created_sheet_count += 1
+            copied_row_count += kept_row_count
+            _log(
+                logger,
+                "info",
+                f"已生成工作表：{unique_name}，保留第 {part.keep_start_row}~{part.keep_end_row} 行（共 {kept_row_count} 行）。",
+            )
 
     if not cancelled:
         _log(logger, "info", f"按行拆分完成，共生成 {created_sheet_count} 个工作表，复制 {copied_row_count} 行。")
     res = {
-        "workbook_name": workbook.Name,
-        "source_sheet_name": source_sheet.Name,
+        "workbook_name": workbook_name,
+        "source_sheet_name": source_sheet_name,
         "created_sheet_count": created_sheet_count,
         "copied_row_count": copied_row_count,
         "rows_per_part": rows_per_part,
@@ -1332,69 +1593,80 @@ def _split_workbook_sheet_by_column_to_files(
         data_start_row,
         logger,
     )
+    delete_ranges_map = _build_column_split_delete_ranges_map(
+        split_values,
+        targets,
+        data_start_row,
+    )
 
+    source_workbook_name = source_workbook.Name
+    source_sheet_name = source_sheet.Name
+    total_targets = len(targets)
     output_paths: list[str] = []
     reserved_paths: set[str] = set()
     copied_row_count = 0
     cancelled = False
 
-    for index, target in enumerate(targets, start=1):
-        if cancel_token is not None and getattr(cancel_token, "is_cancelled", False):
-            cancelled = True
-            _log(logger, "info", "检测到用户取消操作，正在停止后续任务...")
-            break
+    with _excel_split_performance_context(source_workbook, hide_owned_excel=True) as manual_calc:
+        for index, target in enumerate(targets, start=1):
+            if cancel_token is not None and getattr(cancel_token, "is_cancelled", False):
+                cancelled = True
+                _log(
+                    logger,
+                    "info",
+                    f"检测到用户取消操作，已停止后续任务（已生成 {len(output_paths)} 个文件）。",
+                )
+                break
 
-        if progress_callback is not None:
-            try:
-                progress_callback(index, len(targets), target)
-            except Exception:
-                pass
+            if progress_callback is not None:
+                try:
+                    progress_callback(index, total_targets, target)
+                except Exception:
+                    pass
 
-        sheet_name = get_safe_sheet_name(target, fallback="空白")
-        file_base_name = get_safe_split_filename(target, fallback="空白")
-        output_path = get_unique_split_filepath(
-            output_dir,
-            file_base_name,
-            output_extension,
-            reserved_paths,
-        )
-        _log(logger, "info", f"正在生成文件：{source_sheet.Name} -> {output_path}")
-
-        output_workbook = None
-        try:
-            output_workbook, temp_sheet, kept_row_count = _copy_sheet_and_delete_non_target_rows(
-                source_workbook,
-                source_sheet,
-                split_values,
-                target,
-                data_start_row,
-                sheet_name=sheet_name,
+            sheet_name = get_safe_sheet_name(target, fallback="空白")
+            file_base_name = get_safe_split_filename(target, fallback="空白")
+            output_path = get_unique_split_filepath(
+                output_dir,
+                file_base_name,
+                output_extension,
+                reserved_paths,
             )
-            del temp_sheet
-            import gc
-            gc.collect()
+            _log(logger, "info", f"正在生成文件：{source_sheet_name} -> {output_path}")
 
-            output_workbook.SaveAs(
-                os.path.abspath(output_path),
-                FileFormat=output_file_format,
-            )
-            output_workbook.Close(SaveChanges=False)
-            del output_workbook
+            target_delete_ranges, target_kept_count = delete_ranges_map[target]
             output_workbook = None
-        except Exception:
-            if output_workbook is not None:
-                _close_workbook_without_saving(output_workbook)
-            raise
+            try:
+                output_workbook, temp_sheet, kept_row_count = _copy_sheet_and_delete_non_target_rows(
+                    source_workbook,
+                    source_sheet,
+                    split_values,
+                    target,
+                    data_start_row,
+                    sheet_name=sheet_name,
+                    delete_ranges=target_delete_ranges,
+                    kept_row_count=target_kept_count,
+                    recalculate_sheet=manual_calc,
+                )
+                del temp_sheet
+                _save_output_workbook(output_workbook, output_path, output_file_format)
+                _close_output_workbook(output_workbook)
+                del output_workbook
+                output_workbook = None
+            except Exception:
+                if output_workbook is not None:
+                    _close_workbook_without_saving(output_workbook)
+                raise
 
-        output_paths.append(output_path)
-        copied_row_count += kept_row_count
-        _log(logger, "info", f"已生成文件：{output_path}，复制 {kept_row_count} 行。")
+            output_paths.append(output_path)
+            copied_row_count += kept_row_count
+            _log(logger, "info", f"已生成文件：{output_path}，复制 {kept_row_count} 行。")
 
     if not cancelled:
         _log(logger, "info", f"拆分完成，共生成 {len(output_paths)} 个文件，复制 {copied_row_count} 行。")
     res = {
-        "workbook_name": source_workbook.Name,
-        "source_sheet_name": source_sheet.Name,
+        "workbook_name": source_workbook_name,
+        "source_sheet_name": source_sheet_name,
         "created_file_count": len(output_paths),
         "copied_row_count": copied_row_count,
         "output_dir": output_dir,
@@ -1426,7 +1698,8 @@ def split_workbook_sheet_by_column_to_files(
     excel = None
     result = None
     try:
-        source_workbook = _get_or_open_workbook(source_path, logger)
+        with _prefer_hidden_new_excel(True):
+            source_workbook = _get_or_open_workbook(source_path, logger)
         excel = getattr(source_workbook, "Application", None)
         sheet_names = [sheet.Name for sheet in source_workbook.Worksheets]
         resolved_name = resolve_source_sheet_name(source_sheet_name, sheet_names)
@@ -1505,10 +1778,13 @@ def _split_workbook_sheet_by_rows_to_files(
         custom_names=custom_names,
     )
 
+    source_workbook_name = source_workbook.Name
+    source_sheet_name = source_sheet.Name
+    total_plans = len(plans)
     _log(
         logger,
         "info",
-        f"准备按行拆分为多个文件：{source_sheet.Name}，数据行范围：{data_start_row}~{last_row}，每份 {rows_per_part} 行，共 {len(plans)} 个文件",
+        f"准备按行拆分为多个文件：{source_sheet_name}，数据行范围：{data_start_row}~{last_row}，每份 {rows_per_part} 行，共 {total_plans} 个文件",
     )
 
     output_paths: list[str] = []
@@ -1516,63 +1792,64 @@ def _split_workbook_sheet_by_rows_to_files(
     copied_row_count = 0
     cancelled = False
 
-    for index, part in enumerate(plans, start=1):
-        if cancel_token is not None and getattr(cancel_token, "is_cancelled", False):
-            cancelled = True
-            _log(logger, "info", "检测到用户取消操作，正在停止后续任务...")
-            break
+    with _excel_split_performance_context(source_workbook, hide_owned_excel=True) as manual_calc:
+        for index, part in enumerate(plans, start=1):
+            if cancel_token is not None and getattr(cancel_token, "is_cancelled", False):
+                cancelled = True
+                _log(
+                    logger,
+                    "info",
+                    f"检测到用户取消操作，已停止后续任务（已生成 {len(output_paths)} 个文件）。",
+                )
+                break
 
-        if progress_callback is not None:
-            try:
-                progress_callback(index, len(plans), part.name)
-            except Exception:
-                pass
+            if progress_callback is not None:
+                try:
+                    progress_callback(index, total_plans, part.name)
+                except Exception:
+                    pass
 
-        sheet_name = get_safe_sheet_name(part.name, fallback="数据")
-        file_base_name = get_safe_split_filename(part.name, fallback="数据")
-        output_path = get_unique_split_filepath(
-            output_dir,
-            file_base_name,
-            output_extension,
-            reserved_paths,
-        )
-        _log(logger, "info", f"正在生成文件：{source_sheet.Name} -> {output_path}")
-
-        output_workbook = None
-        try:
-            output_workbook, temp_sheet, kept_row_count = _copy_sheet_and_keep_row_range(
-                source_workbook,
-                source_sheet,
-                data_start_row=data_start_row,
-                last_row=last_row,
-                keep_start_row=part.keep_start_row,
-                keep_end_row=part.keep_end_row,
-                sheet_name=sheet_name,
+            sheet_name = get_safe_sheet_name(part.name, fallback="数据")
+            file_base_name = get_safe_split_filename(part.name, fallback="数据")
+            output_path = get_unique_split_filepath(
+                output_dir,
+                file_base_name,
+                output_extension,
+                reserved_paths,
             )
-            del temp_sheet
-            import gc
-            gc.collect()
-            output_workbook.SaveAs(
-                os.path.abspath(output_path),
-                FileFormat=output_file_format,
-            )
-            output_workbook.Close(SaveChanges=False)
-            del output_workbook
+            _log(logger, "info", f"正在生成文件：{source_sheet_name} -> {output_path}")
+
             output_workbook = None
-        except Exception:
-            if output_workbook is not None:
-                _close_workbook_without_saving(output_workbook)
-            raise
+            try:
+                output_workbook, temp_sheet, kept_row_count = _copy_sheet_and_keep_row_range(
+                    source_workbook,
+                    source_sheet,
+                    data_start_row=data_start_row,
+                    last_row=last_row,
+                    keep_start_row=part.keep_start_row,
+                    keep_end_row=part.keep_end_row,
+                    sheet_name=sheet_name,
+                    recalculate_sheet=manual_calc,
+                )
+                del temp_sheet
+                _save_output_workbook(output_workbook, output_path, output_file_format)
+                _close_output_workbook(output_workbook)
+                del output_workbook
+                output_workbook = None
+            except Exception:
+                if output_workbook is not None:
+                    _close_workbook_without_saving(output_workbook)
+                raise
 
-        output_paths.append(output_path)
-        copied_row_count += kept_row_count
-        _log(logger, "info", f"已生成文件：{output_path}，复制 {kept_row_count} 行。")
+            output_paths.append(output_path)
+            copied_row_count += kept_row_count
+            _log(logger, "info", f"已生成文件：{output_path}，复制 {kept_row_count} 行。")
 
     if not cancelled:
         _log(logger, "info", f"按行拆分完成，共生成 {len(output_paths)} 个文件，复制 {copied_row_count} 行。")
     res = {
-        "workbook_name": source_workbook.Name,
-        "source_sheet_name": source_sheet.Name,
+        "workbook_name": source_workbook_name,
+        "source_sheet_name": source_sheet_name,
         "created_file_count": len(output_paths),
         "copied_row_count": copied_row_count,
         "rows_per_part": rows_per_part,
@@ -1611,7 +1888,8 @@ def split_workbook_sheet_by_rows_to_files(
     excel = None
     result = None
     try:
-        source_workbook = _get_or_open_workbook(source_path, logger)
+        with _prefer_hidden_new_excel(True):
+            source_workbook = _get_or_open_workbook(source_path, logger)
         excel = getattr(source_workbook, "Application", None)
         sheet_names = [sheet.Name for sheet in source_workbook.Worksheets]
         resolved_name = resolve_source_sheet_name(source_sheet_name, sheet_names)

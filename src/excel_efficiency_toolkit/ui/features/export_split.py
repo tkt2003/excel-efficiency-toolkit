@@ -155,7 +155,14 @@ class ExportSplitController(FeatureController):
 
         def on_success(result):
             if result.get("cancelled"):
-                self.logger.info("拆分任务已由用户取消。")
+                if output_mode == "files":
+                    self.logger.info(
+                        f"拆分任务已由用户取消，已完成 {result.get('created_file_count', 0)} 个文件。"
+                    )
+                else:
+                    self.logger.info(
+                        f"拆分任务已由用户取消，已完成 {result.get('created_sheet_count', 0)} 个工作表。"
+                    )
                 return
             self.logger.info(f"工作簿名：{result['workbook_name']}")
             self.logger.info(f"源 sheet 名：{result['source_sheet_name']}")
@@ -576,7 +583,14 @@ class ExportSplitController(FeatureController):
 
         def on_success(result):
             if result.get("cancelled"):
-                self.logger.info("拆分任务已由用户取消。")
+                if output_mode == "files":
+                    self.logger.info(
+                        f"拆分任务已由用户取消，已完成 {result.get('created_file_count', 0)} 个文件。"
+                    )
+                else:
+                    self.logger.info(
+                        f"拆分任务已由用户取消，已完成 {result.get('created_sheet_count', 0)} 个工作表。"
+                    )
                 return
             self.logger.info(f"工作簿名：{result['workbook_name']}")
             self.logger.info(f"源 sheet 名：{result['source_sheet_name']}")
@@ -624,7 +638,14 @@ class ExportSplitController(FeatureController):
 
     def _log_rows_success(self, result, output_mode, split_mode_desc):
         if result.get("cancelled"):
-            self.logger.info("拆分任务已由用户取消。")
+            if output_mode == "files":
+                self.logger.info(
+                    f"拆分任务已由用户取消，已完成 {result.get('created_file_count', 0)} 个文件。"
+                )
+            else:
+                self.logger.info(
+                    f"拆分任务已由用户取消，已完成 {result.get('created_sheet_count', 0)} 个工作表。"
+                )
             return
         self.logger.info(f"工作簿名：{result['workbook_name']}")
         self.logger.info(f"源 sheet 名：{result['source_sheet_name']}")

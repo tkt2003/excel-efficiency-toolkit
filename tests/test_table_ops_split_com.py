@@ -45,13 +45,29 @@ class _FakeRange:
 
 
 class _FakeDeletedRow:
-    def __init__(self, sheet, row_number):
+    def __init__(self, sheet, row_spec):
         self.sheet = sheet
-        self.row_number = row_number
+        self.row_spec = row_spec
+
+    def _parse_bounds(self):
+        if isinstance(self.row_spec, int):
+            return self.row_spec, self.row_spec
+        if isinstance(self.row_spec, str) and ":" in self.row_spec:
+            start_text, end_text = self.row_spec.split(":", 1)
+            start_row = int(start_text)
+            end_row = int(end_text)
+            if start_row > end_row:
+                raise ValueError(f"无效行区间：{self.row_spec}")
+            return start_row, end_row
+        raise TypeError(f"不支持的行选择器：{self.row_spec!r}")
 
     def Delete(self):
-        self.sheet.delete_history.append(self.row_number)
-        del self.sheet.values[self.row_number - 1]
+        start_row, end_row = self._parse_bounds()
+        if start_row < 1 or end_row > len(self.sheet.values):
+            raise IndexError(f"删除行越界：({start_row}, {end_row}), 当前行数={len(self.sheet.values)}")
+        self.sheet.delete_range_history.append((start_row, end_row))
+        self.sheet.delete_history.extend(range(end_row, start_row - 1, -1))
+        del self.sheet.values[start_row - 1 : end_row]
 
 
 class _FakeWorksheet:
@@ -74,7 +90,13 @@ class _FakeWorksheet:
         self.shapes = shapes or []
         self.freeze_panes = freeze_panes
         self.delete_history = []
+        self.delete_range_history = []
+        self.calculate_calls = 0
+        self.DisplayPageBreaks = True
         self.copy_of = None
+
+    def Calculate(self):
+        self.calculate_calls += 1
 
     @property
     def Name(self):
@@ -177,7 +199,16 @@ class _FakeWorkbook:
 
 
 class _FakeExcel:
-    def __init__(self, *, fail_save=False):
+    def __init__(
+        self,
+        *,
+        fail_save=False,
+        visible=True,
+        screen_updating=True,
+        enable_events=True,
+        display_alerts=True,
+        calculation=-4105,
+    ):
         self.ActiveWorkbook = None
         self.source_workbook = None
         self.fail_save = fail_save
@@ -185,6 +216,57 @@ class _FakeExcel:
         self.copy_calls = []
         self.quit_called = False
         self.Workbooks = _FakeWorksheets([])
+        self.setting_changes = []
+        self._Visible = visible
+        self._ScreenUpdating = screen_updating
+        self._EnableEvents = enable_events
+        self._DisplayAlerts = display_alerts
+        self._Calculation = calculation
+
+    @property
+    def Visible(self):
+        return self._Visible
+
+    @Visible.setter
+    def Visible(self, value):
+        self.setting_changes.append(("Visible", value))
+        self._Visible = value
+
+    @property
+    def ScreenUpdating(self):
+        return self._ScreenUpdating
+
+    @ScreenUpdating.setter
+    def ScreenUpdating(self, value):
+        self.setting_changes.append(("ScreenUpdating", value))
+        self._ScreenUpdating = value
+
+    @property
+    def EnableEvents(self):
+        return self._EnableEvents
+
+    @EnableEvents.setter
+    def EnableEvents(self, value):
+        self.setting_changes.append(("EnableEvents", value))
+        self._EnableEvents = value
+
+    @property
+    def DisplayAlerts(self):
+        return self._DisplayAlerts
+
+    @DisplayAlerts.setter
+    def DisplayAlerts(self, value):
+        self.setting_changes.append(("DisplayAlerts", value))
+        self._DisplayAlerts = value
+
+    @property
+    def Calculation(self):
+        return self._Calculation
+
+    @Calculation.setter
+    def Calculation(self, value):
+        self.setting_changes.append(("Calculation", value))
+        self._Calculation = value
 
     def Quit(self):
         self.quit_called = True
@@ -332,10 +414,18 @@ def test_split_copies_source_sheet_and_deletes_non_target_rows_in_reverse_order(
         "AB": [5, 4, 3, 2],
     }
 
+    expected_delete_ranges = {
+        "武汉_2": [(5, 6), (3, 3)],
+        "深圳": [(4, 6), (2, 2)],
+        "空白": [(6, 6), (2, 4)],
+        "AB": [(2, 5)],
+    }
+
     for sheet in copied_sheets:
         assert sheet.values[0] == source_values[0]
         assert sheet.values[1:] == expected_rows_by_sheet[sheet.Name]
         assert sheet.delete_history == expected_delete_history[sheet.Name]
+        assert sheet.delete_range_history == expected_delete_ranges[sheet.Name]
         assert all(row_number >= 2 for row_number in sheet.delete_history)
         assert sheet.delete_history == sorted(sheet.delete_history, reverse=True)
         assert sheet.format_marker == source_sheet.format_marker
@@ -440,12 +530,20 @@ def test_split_workbook_sheet_by_column_to_files_copies_source_sheet_and_closes_
 
     assert [call["source"] for call in excel.copy_calls] == [source_sheet] * 4
     assert [call["after"] for call in excel.copy_calls] == [None] * 4
+    expected_delete_ranges_by_file = {
+        "武汉.xlsx": [(5, 6), (3, 3)],
+        "深圳.xlsx": [(4, 6), (2, 2)],
+        "空白.xlsx": [(6, 6), (2, 4)],
+        "AB.xlsx": [(2, 5)],
+    }
     for output_workbook in excel.created_workbooks:
         output_path = Path(output_workbook.save_calls[0]["path"])
         output_sheet = output_workbook.Worksheets(1)
         assert output_sheet.values[0] == source_values[0]
         assert output_sheet.values[1:] == expected_rows_by_file[output_path.name]
         assert output_sheet.delete_history == expected_delete_history[output_path.name]
+        assert output_sheet.delete_range_history == expected_delete_ranges_by_file[output_path.name]
+        assert output_sheet.calculate_calls == 1
         assert output_sheet.format_marker == source_sheet.format_marker
         assert output_sheet.page_setup == source_sheet.page_setup
         assert output_sheet.shapes == source_sheet.shapes
@@ -1365,3 +1463,419 @@ def test_sheet_split_keeps_user_workbook_and_excel_alive(monkeypatch):
     assert workbook.close_calls == []
     assert excel.quit_called is False
 
+
+
+# ======================================================================
+# v1.3.0 阶段一：区间删除与 COM 性能优化专项测试
+# ======================================================================
+
+
+def test_merge_row_intervals_desc_merges_contiguous_and_orders_bottom_up():
+    assert table_ops.merge_row_intervals_desc([]) == []
+    assert table_ops.merge_row_intervals_desc([5]) == [(5, 5)]
+    assert table_ops.merge_row_intervals_desc([2, 3, 4, 5]) == [(2, 5)]
+    assert table_ops.merge_row_intervals_desc([10, 8, 9, 4, 5, 5]) == [(8, 10), (4, 5)]
+    assert table_ops.merge_row_intervals_desc([2, 4, 6, 8]) == [(8, 8), (6, 6), (4, 4), (2, 2)]
+
+    with pytest.raises(ValueError, match="大于等于 1"):
+        table_ops.merge_row_intervals_desc([0, 2, 3])
+
+
+def test_get_row_split_delete_ranges_first_middle_last_and_full_keep():
+    # 数据 4~121，仅保留首行 4 -> 仅删除下方 5~121（1 次调用）
+    assert table_ops._get_row_split_delete_ranges(4, 121, 4, 4) == [(5, 121)]
+    # 保留中间行 50 -> 先删下方 51~121，再删上方 4~49（2 次调用）
+    assert table_ops._get_row_split_delete_ranges(4, 121, 50, 50) == [(51, 121), (4, 49)]
+    # 保留末行 121 -> 仅删除上方 4~120（1 次调用）
+    assert table_ops._get_row_split_delete_ranges(4, 121, 121, 121) == [(4, 120)]
+    # 每 N 行一份：保留 10~19
+    assert table_ops._get_row_split_delete_ranges(4, 121, 10, 19) == [(20, 121), (4, 9)]
+    # 全保留 -> 0 次删除
+    assert table_ops._get_row_split_delete_ranges(4, 121, 4, 121) == []
+
+
+def test_get_column_split_delete_ranges_contiguous_non_contiguous_blanks_and_duplicates():
+    # 数据行 4~11：连续、非连续、空白、重复值
+    values = ["财务", "财务", "研发", None, "  ", "研发", "财务", "运营"]
+    # 财务位于 4, 5, 10 -> 删除 11, 6~9（逆序）
+    assert table_ops._get_column_split_delete_ranges(values, "财务", data_start_row=4) == [
+        (11, 11),
+        (6, 9),
+    ]
+    # 空白位于 7, 8 -> 删除 9~11, 4~6
+    assert table_ops._get_column_split_delete_ranges(values, "空白", data_start_row=4) == [
+        (9, 11),
+        (4, 6),
+    ]
+    # 运营仅位于末行 11 -> 仅删除 4~10（1 次调用）
+    assert table_ops._get_column_split_delete_ranges(values, "运营", data_start_row=4) == [
+        (4, 10),
+    ]
+    # 研发位于 6, 9 -> 删除 10~11, 7~8, 4~5
+    assert table_ops._get_column_split_delete_ranges(values, "研发", data_start_row=4) == [
+        (10, 11),
+        (7, 8),
+        (4, 5),
+    ]
+
+
+def test_row_split_118_rows_drastically_reduces_com_delete_calls(monkeypatch, tmp_path):
+    headers = [
+        ["2026年12月模拟工资表", "", "", ""],
+        ["基本信息", "", "薪资", ""],
+        ["工号", "姓名", "基本工资", "实发公式"],
+    ]
+    data = [
+        [f"EMP{i:04d}", f"员工{i:03d}" if i != 6 else "张重名", 8000 + i * 10, f"=C{i + 3}*0.9"]
+        for i in range(1, 119)
+    ]
+    data[11][1] = "张重名"  # 第 12 行重复姓名
+    source_values = headers + data
+    original_source_values = deepcopy(source_values)
+
+    excel = _FakeExcel()
+    workbook = _FakeWorkbook([{"name": "工资明细", "values": source_values}], application=excel)
+    excel.source_workbook = workbook
+    excel.ActiveWorkbook = workbook
+    source_sheet = workbook.Worksheets("工资明细")
+    source_sheet.format_marker = {"font": "微软雅黑", "border": "细线"}
+    source_sheet.page_setup = {"orientation": "横向", "header": "工资条"}
+    source_sheet.shapes = ["财务复核章"]
+    source_sheet.freeze_panes = "C4"
+
+    monkeypatch.setattr(table_ops, "_get_or_open_workbook", lambda *args, **kwargs: workbook)
+
+    result = table_ops.split_workbook_sheet_by_rows_to_files(
+        source_path="D:/测试/工资_118.xlsx",
+        source_sheet_name="工资明细",
+        output_dir=tmp_path,
+        rows_per_part=1,
+        header_row=3,
+        data_start_row=4,
+        name_column="B",
+    )
+
+    assert result["created_file_count"] == 118
+    assert result["copied_row_count"] == 118
+    # 优化前需 118 * 117 = 13,806 次删除；区间删除后首末各 1 次、中间 116 份各 2 次 = 234 次
+    total_delete_calls = sum(
+        len(wb.Worksheets(1).delete_range_history) for wb in excel.created_workbooks
+    )
+    assert total_delete_calls == 234
+
+    # 校验首行、中间第 50 行、末行（第 118 行）
+    first_sheet = excel.created_workbooks[0].Worksheets(1)
+    assert first_sheet.delete_range_history == [(5, 121)]
+    assert first_sheet.values == headers + [data[0]]
+    assert first_sheet.calculate_calls == 1
+
+    mid_sheet = excel.created_workbooks[49].Worksheets(1)
+    assert mid_sheet.delete_range_history == [(54, 121), (4, 52)]
+    assert mid_sheet.values == headers + [data[49]]
+    assert mid_sheet.format_marker == source_sheet.format_marker
+    assert mid_sheet.page_setup == source_sheet.page_setup
+    assert mid_sheet.shapes == source_sheet.shapes
+    assert mid_sheet.freeze_panes == source_sheet.freeze_panes
+    assert mid_sheet.calculate_calls == 1
+
+    last_sheet = excel.created_workbooks[117].Worksheets(1)
+    assert last_sheet.delete_range_history == [(4, 120)]
+    assert last_sheet.values == headers + [data[117]]
+
+    # 重复姓名自动去重，不覆盖
+    output_names = [Path(p).name for p in result["output_paths"]]
+    assert "张重名.xlsx" in output_names
+    assert "张重名_2.xlsx" in output_names
+
+    # 表头和源工作表完全受保护
+    assert source_sheet.values == original_source_values
+    assert source_sheet.delete_range_history == []
+    assert source_sheet.DisplayPageBreaks is True
+
+
+def test_row_split_every_n_rows_uses_at_most_two_interval_deletes_per_part(monkeypatch):
+    headers = [["总标题", ""], ["工号", "姓名"]]
+    data = [[i, f"员工{i}"] for i in range(1, 9)]  # 8 行：行 3~10
+    source_values = headers + data
+
+    excel = _FakeExcel()
+    workbook = _FakeWorkbook([{"name": "明细", "values": source_values}], application=excel)
+    source_sheet = workbook.Worksheets("明细")
+    monkeypatch.setattr(table_ops, "_get_or_open_workbook", lambda *args, **kwargs: workbook)
+
+    result = table_ops.split_workbook_sheet_by_rows(
+        source_path="D:/测试/明细.xlsx",
+        source_sheet_name="明细",
+        rows_per_part=3,
+        header_row=2,
+        data_start_row=3,
+    )
+
+    assert result["created_sheet_count"] == 3
+    assert result["copied_row_count"] == 8
+
+    copied = [s for s in workbook.Worksheets if s.copy_of is source_sheet]
+    assert [s.Name for s in copied] == ["第1批", "第2批", "第3批"]
+    assert copied[0].delete_range_history == [(6, 10)]
+    assert copied[0].values == headers + data[0:3]
+    assert copied[1].delete_range_history == [(9, 10), (3, 5)]
+    assert copied[1].values == headers + data[3:6]
+    assert copied[2].delete_range_history == [(3, 8)]
+    assert copied[2].values == headers + data[6:8]
+    assert source_sheet.values == source_values
+
+
+def test_column_split_reduces_com_delete_calls_for_contiguous_and_non_contiguous(monkeypatch, tmp_path):
+    headers = [["标题", "", ""], ["工号", "部门", "公式"]]
+    # 10 行数据（行 3~12）：财务连续 4 行，研发分散，空白 2 行，审计 1 行
+    data = [
+        [1, "财务", "=A3*10"],
+        [2, "财务", "=A4*10"],
+        [3, "财务", "=A5*10"],
+        [4, "财务", "=A6*10"],
+        [5, "研发", "=A7*10"],
+        [6, "", "=A8*10"],
+        [7, None, "=A9*10"],
+        [8, "研发", "=A10*10"],
+        [9, "研发", "=A11*10"],
+        [10, "审计", "=A12*10"],
+    ]
+    source_values = headers + data
+    excel = _FakeExcel()
+    workbook = _FakeWorkbook([{"name": "明细", "values": source_values}], application=excel)
+    excel.source_workbook = workbook
+    excel.ActiveWorkbook = workbook
+    source_sheet = workbook.Worksheets("明细")
+    monkeypatch.setattr(table_ops, "_get_or_open_workbook", lambda *args, **kwargs: workbook)
+
+    result = table_ops.split_workbook_sheet_by_column_to_files(
+        source_path="D:/测试/按列.xlsx",
+        source_sheet_name="明细",
+        column_input="B",
+        output_dir=tmp_path,
+        header_row=2,
+        data_start_row=3,
+    )
+
+    assert result["created_file_count"] == 4
+    assert result["copied_row_count"] == 10
+    by_name = {
+        Path(wb.save_calls[0]["path"]).name: wb.Worksheets(1)
+        for wb in excel.created_workbooks
+    }
+    # 逐行删除需 6 + 7 + 8 + 9 = 30 次；区间删除仅需 1 + 3 + 2 + 1 = 7 次
+    assert by_name["财务.xlsx"].delete_range_history == [(7, 12)]
+    assert by_name["财务.xlsx"].values == headers + data[0:4]
+    assert by_name["研发.xlsx"].delete_range_history == [(12, 12), (8, 9), (3, 6)]
+    assert by_name["研发.xlsx"].values == headers + [data[4], data[7], data[8]]
+    assert by_name["空白.xlsx"].delete_range_history == [(10, 12), (3, 7)]
+    assert by_name["空白.xlsx"].values == headers + [data[5], data[6]]
+    assert by_name["审计.xlsx"].delete_range_history == [(3, 11)]
+    assert by_name["审计.xlsx"].values == headers + [data[9]]
+    assert source_sheet.values == source_values
+
+
+def test_split_performance_context_sets_and_restores_excel_settings_including_on_error(monkeypatch, tmp_path):
+    # 正常完成：禁用期间关闭重绘/事件/提示并切手动计算，完成后恢复原值
+    excel = _FakeExcel(
+        visible=True,
+        screen_updating=True,
+        enable_events=True,
+        display_alerts=True,
+        calculation=-4105,
+    )
+    workbook = _FakeWorkbook(
+        [{"name": "源表", "values": [["姓名", "值"], ["甲", 1], ["乙", 2]]}],
+        application=excel,
+    )
+    excel.source_workbook = workbook
+    excel.ActiveWorkbook = workbook
+    seen_during_copy = []
+    orig_copy = excel.copy_sheet_to_new_workbook
+
+    def capture_during_copy(sheet):
+        seen_during_copy.append(
+            (excel.ScreenUpdating, excel.EnableEvents, excel.DisplayAlerts, excel.Calculation)
+        )
+        return orig_copy(sheet)
+
+    excel.copy_sheet_to_new_workbook = capture_during_copy
+    monkeypatch.setattr(table_ops, "_get_or_open_workbook", lambda *args, **kwargs: workbook)
+
+    table_ops.split_workbook_sheet_by_rows_to_files(
+        source_path="D:/测试/源.xlsx",
+        source_sheet_name="源表",
+        output_dir=tmp_path,
+        rows_per_part=1,
+    )
+
+    assert seen_during_copy == [
+        (False, False, False, table_ops.XL_CALCULATION_MANUAL),
+        (False, False, False, table_ops.XL_CALCULATION_MANUAL),
+    ]
+    assert excel.ScreenUpdating is True
+    assert excel.EnableEvents is True
+    assert excel.DisplayAlerts is True
+    assert excel.Calculation == -4105
+
+    # 异常中断（SaveAs 失败）：同样必须恢复原 Excel 设置，不永久篡改
+    failing_excel = _FakeExcel(fail_save=True, calculation=-4105)
+    failing_wb = _FakeWorkbook(
+        [{"name": "源表", "values": [["姓名"], ["甲"], ["乙"]]}],
+        application=failing_excel,
+    )
+    failing_excel.source_workbook = failing_wb
+    failing_excel.ActiveWorkbook = failing_wb
+    monkeypatch.setattr(table_ops, "_get_or_open_workbook", lambda *args, **kwargs: failing_wb)
+
+    with pytest.raises(RuntimeError, match="SaveAs 失败"):
+        table_ops.split_workbook_sheet_by_rows_to_files(
+            source_path="D:/测试/源.xlsx",
+            source_sheet_name="源表",
+            output_dir=tmp_path,
+            rows_per_part=1,
+        )
+
+    assert failing_excel.ScreenUpdating is True
+    assert failing_excel.EnableEvents is True
+    assert failing_excel.DisplayAlerts is True
+    assert failing_excel.Calculation == -4105
+
+
+def test_user_existing_excel_is_not_hidden_closed_or_quit_and_settings_restored(monkeypatch, tmp_path):
+    excel = _FakeExcel(visible=True, screen_updating=True, calculation=-4105)
+    excel.Hwnd = 555123
+    workbook = _FakeWorkbook(
+        [{"name": "源表", "values": [["姓名", "部门"], ["甲", "财务"], ["乙", "研发"]]}],
+        name="用户已打开.xlsx",
+        application=excel,
+    )
+    excel.source_workbook = workbook
+    excel.ActiveWorkbook = workbook
+    table_ops._register_workbook_session(
+        table_ops.WorkbookSession(
+            excel=excel,
+            workbook=workbook,
+            owns_excel=False,
+            owns_workbook=False,
+            com_initialized=False,
+        )
+    )
+    monkeypatch.setattr(table_ops, "_get_or_open_workbook", lambda *args, **kwargs: workbook)
+
+    result = table_ops.split_workbook_sheet_by_rows_to_files(
+        source_path="D:/测试/用户已打开.xlsx",
+        source_sheet_name="源表",
+        output_dir=tmp_path,
+        rows_per_part=1,
+    )
+
+    assert result["created_file_count"] == 2
+    # 用户已有的 Excel 绝不可被隐藏、关闭工作簿或退出
+    assert ("Visible", False) not in excel.setting_changes
+    assert excel.Visible is True
+    assert workbook.close_calls == []
+    assert excel.quit_called is False
+    # 全局设置必须完整恢复
+    assert excel.ScreenUpdating is True
+    assert excel.EnableEvents is True
+    assert excel.DisplayAlerts is True
+    assert excel.Calculation == -4105
+    # 清理测试 session 避免影响后续测试
+    table_ops._WORKBOOK_SESSIONS.pop(id(workbook), None)
+    table_ops._EXCEL_SESSION_COUNTS.pop(table_ops._get_excel_id(excel), None)
+
+
+def test_split_cancellation_preserves_completed_files_reports_count_and_restores_settings(
+    monkeypatch,
+    tmp_path,
+):
+    excel = _FakeExcel(visible=True, screen_updating=True, calculation=-4105)
+    workbook = _FakeWorkbook(
+        [{"name": "源表", "values": [["工号", "姓名"], [1, "张三"], [2, "李四"], [3, "王五"]]}],
+        application=excel,
+    )
+    excel.source_workbook = workbook
+    excel.ActiveWorkbook = workbook
+    table_ops._register_workbook_session(
+        table_ops.WorkbookSession(
+            excel=excel,
+            workbook=workbook,
+            owns_excel=True,
+            owns_workbook=True,
+            com_initialized=False,
+        )
+    )
+    monkeypatch.setattr(table_ops, "_get_or_open_workbook", lambda *args, **kwargs: workbook)
+
+    logs = []
+    logger = type("L", (), {"info": lambda self, m: logs.append(m), "error": lambda self, m: logs.append(m)})()
+    cancel_token = table_ops.CancellationToken()
+
+    def progress_cb(current, total, name):
+        if current >= 2:
+            cancel_token.cancel()
+
+    result = table_ops.split_workbook_sheet_by_rows_to_files(
+        source_path="D:/测试/源.xlsx",
+        source_sheet_name="源表",
+        output_dir=tmp_path,
+        rows_per_part=1,
+        name_column="B",
+        logger=logger,
+        cancel_token=cancel_token,
+        progress_callback=progress_cb,
+    )
+
+    assert result["cancelled"] is True
+    assert result["created_file_count"] == 2
+    assert len(result["output_paths"]) == 2
+    assert all(Path(p).exists() for p in result["output_paths"])
+    assert any("已生成 2 个文件" in msg for msg in logs)
+    assert excel.ScreenUpdating is True
+    assert excel.Calculation == -4105
+    assert excel.quit_called is True
+
+
+def test_tool_created_excel_uses_hidden_mode_only_under_prefer_hidden_context(monkeypatch, tmp_path):
+    source_path = tmp_path / "sample.xlsx"
+    source_path.write_text("fixture", encoding="utf-8")
+
+    created_instances = []
+
+    class FakeDispatchWin32:
+        @staticmethod
+        def DispatchEx(prog_id):
+            assert prog_id == "Excel.Application"
+            ex = _FakeExcel()
+            ex.Hwnd = 7000 + len(created_instances)
+
+            def open_wb(path, UpdateLinks=0):
+                wb = _FakeWorkbook([], name="sample.xlsx", application=ex)
+                wb.FullName = str(path)
+                ex.Workbooks._sheets.append(wb)
+                return wb
+
+            ex.Workbooks.Open = open_wb
+            created_instances.append(ex)
+            return ex
+
+    monkeypatch.setattr(table_ops, "get_active_excel", lambda: None)
+    import sys
+    import types
+
+    fake_win32com = types.ModuleType("win32com")
+    fake_win32com.client = FakeDispatchWin32
+    monkeypatch.setitem(sys.modules, "win32com", fake_win32com)
+    monkeypatch.setitem(sys.modules, "win32com.client", FakeDispatchWin32)
+
+    with table_ops._prefer_hidden_new_excel(True):
+        wb_hidden = table_ops._get_or_open_workbook(str(source_path))
+    assert created_instances[0].Visible is False
+    table_ops._find_workbook_session(wb_hidden).com_initialized = False
+    table_ops._cleanup_excel_session(workbook=wb_hidden)
+
+    wb_visible = table_ops._get_or_open_workbook(str(source_path))
+    assert created_instances[1].Visible is True
+    table_ops._find_workbook_session(wb_visible).com_initialized = False
+    table_ops._cleanup_excel_session(workbook=wb_visible)
