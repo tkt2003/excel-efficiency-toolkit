@@ -83,3 +83,15 @@ Get-Item .\dist\老头表格助手.exe
 12. 点击【数据穿透查询】，确认模式选择弹窗能打开，然后取消。
 13. 点击【按模板批量生成 Excel】，确认模式选择弹窗能打开，然后取消。
 14. 确认日志区正常显示操作记录。
+
+## 官网同步发布及线上下载验证
+
+- 将正式 ZIP 上传至老头附注助手官网对应的 Cloudflare R2 存储桶 `audit-notes-sync-releases`（按版本号分目录存放：`tools/excel-efficiency-toolkit/vX.Y.Z/excel-efficiency-toolkit-vX.Y.Z.zip`，保留历史发布包不覆盖）。
+- 更新官网项目 `D:\Project\audit-notes-sync-website` 中的以下文件：
+  - `_redirects`：更新 `/download/table-helper` 302 跳转至新版 R2 直链；
+  - `download.html` 与 `tools.html`：同步更新老头表格助手的版本号、实际工具数量、功能简介、下载链接、发布日期、文件大小、SHA256 校验信息及更新日志；
+  - 不改动老头附注助手自身的版本号、下载链接、授权、支付及官网整体布局。
+- 运行官网测试脚本（`pwsh` 执行 `tests/*.ps1`）并确认全部通过。
+- 执行 `D:\Project\audit-notes-sync-website\publish.ps1` 部署官网到 Cloudflare Pages，并同步提交推送官网源码仓库。
+- 实际访问线上官网（`https://fuzhu.aceari.com/download`、`https://fuzhu.aceari.com/tools`）及短链 `https://fuzhu.aceari.com/download/table-helper`，确认显示版本号与工具数量准确，并通过线上入口实际下载发布包，核对字节大小与 SHA256 一致。
+- 确认历史版本发布包仍可正常访问，未被覆盖或删除。
